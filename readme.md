@@ -1,6 +1,6 @@
 # SpaceStation 1
 
-A **Cmajor** effect plugin emulating the **PlayStation 1 SPU hardware reverb** (Nocash PSX-SPX accurate), featuring 9 original Sony SDK presets, a 39-tap half-band FIR resampler, 16-bit Q15 fixed-point processing, and a custom **PS1-styled WebView UI** (`980×220`, resizable).
+A **Cmajor** effect plugin emulating the **PlayStation 1 SPU hardware reverb**, featuring 9 original Sony SDK presets, a 39-tap half-band FIR resampler, 16-bit Q15 fixed-point processing, and a custom **PS1-styled WebView UI** (`980×220`, resizable).
 
 ## Features
 
