@@ -1,0 +1,630 @@
+/*
+    SpaceStation 1 - PS1 SPU Hardware Reverb (Nocash PSX-SPX Accurate)
+    Ported to Cmajor (with Anti-Aliased Host Resampling & Wet Peak Limiter)
+*/
+
+processor SpaceStation1 [[ main ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    // --- User Controls ---
+    input event float preset [[ name: "Preset", min: 0, max: 8, init: 4, step: 1, text: "Room|Studio Small|Studio Medium|Studio Large|Hall|Half Echo|Space Echo|Chaos Echo|Delay" ]];
+    input event float mix [[ name: "Dry/Wet Mix", min: 0, max: 100, init: 35, unit: "%" ]];
+    input event float inputGain [[ name: "Input Gain / Drive", min: -12, max: 12, init: 0, unit: "dB" ]];
+    input event float wallScale [[ name: "Wall Feedback Scale", min: 0, max: 1.25, init: 1.0 ]];
+    input event float dampScale [[ name: "Damping Scale", min: 0.25, max: 2.5, init: 1.0 ]];
+    input event float stereoWidth [[ name: "Stereo Width", min: 0, max: 100, init: 100, unit: "%" ]];
+    input event float hwMode [[ name: "Hardware Mode", min: 0, max: 2, init: 0, step: 1, text: "Authentic 22.05 kHz + 16-Bit Q15|22.05 kHz Floating-Point|Full-Rate Clean" ]];
+
+    // --- Constants ---
+    let FIR_LEN       = 39;
+    let MAX_SPU_WORDS = 524288;
+    let SPU_BASE_RATE = 44100.0f;
+    let SPU_CORE_RATE = 22050.0f;
+    let TWO_PI        = 6.28318530718f;
+
+    // --- Parameter State ---
+    int   paramPreset    = 4;
+    float paramMix       = 35.0f;
+    float paramInputGain = 0.0f;
+    float paramWallScale = 1.0f;
+    float paramDampScale = 1.0f;
+    float paramWidth     = 100.0f;
+    int   paramHwMode    = 0;
+
+    // --- Derived Engine Parameters ---
+    int   lastPreset  = -1;
+    int   lastHwMode  = -1;
+    int   bufLen      = 20480;
+    int   spuPos      = 0;
+
+    int   dAPF1   = 1;
+    int   dAPF2   = 1;
+    int   mLSAME  = 0;
+    int   mRSAME  = 0;
+    int   mLCOMB1 = 0;
+    int   mRCOMB1 = 0;
+    int   mLCOMB2 = 0;
+    int   mRCOMB2 = 0;
+    int   dLSAME  = 0;
+    int   dRSAME  = 0;
+    int   mLDIFF  = 0;
+    int   mRDIFF  = 0;
+    int   mLCOMB3 = 0;
+    int   mRCOMB3 = 0;
+    int   mLCOMB4 = 0;
+    int   mRCOMB4 = 0;
+    int   dLDIFF  = 0;
+    int   dRDIFF  = 0;
+    int   mLAPF1  = 0;
+    int   mRAPF1  = 0;
+    int   mLAPF2  = 0;
+    int   mRAPF2  = 0;
+
+    float vIIR   = 0.5f;
+    float vCOMB1 = 0.0f;
+    float vCOMB2 = 0.0f;
+    float vCOMB3 = 0.0f;
+    float vCOMB4 = 0.0f;
+    float vWALL  = 0.0f;
+    float vAPF1  = 0.0f;
+    float vAPF2  = 0.0f;
+    float vLIN   = -1.0f;
+    float vRIN   = -1.0f;
+
+    float wetMix   = 0.35f;
+    float dryMix   = 0.65f;
+    float inGain   = 1.0f;
+    float widthAmt = 1.0f;
+
+    // --- Resampler & Anti-Aliasing State ---
+    int   dsIdx      = 0;
+    int   usIdx      = 0;
+    int   phase22k   = 0;
+    float tick44k    = 0.0f;
+
+    // 4-point Cubic Hermite history (Input: Host -> 44.1 kHz)
+    float inHist0L   = 0.0f, inHist1L = 0.0f, inHist2L = 0.0f, inHist3L = 0.0f;
+    float inHist0R   = 0.0f, inHist1R = 0.0f, inHist2R = 0.0f, inHist3R = 0.0f;
+
+    // 4-point Cubic Hermite history (Output: 44.1 kHz -> Host)
+    float outHist0L  = 0.0f, outHist1L = 0.0f, outHist2L = 0.0f, outHist3L = 0.0f;
+    float outHist0R  = 0.0f, outHist1R = 0.0f, outHist2R = 0.0f, outHist3R = 0.0f;
+
+    // 2-pole Butterworth Pre-Filter for Host Rates > 44.1 kHz
+    bool  useAaFilter = false;
+    float aaB0 = 1.0f, aaB1 = 0.0f, aaB2 = 0.0f, aaA1 = 0.0f, aaA2 = 0.0f;
+    float aaZ1L = 0.0f, aaZ2L = 0.0f;
+    float aaZ1R = 0.0f, aaZ2R = 0.0f;
+
+    float spuOutL    = 0.0f;
+    float spuOutR    = 0.0f;
+
+    // --- Wet Limiter State ---
+    float limEnv     = 0.0f;
+    float limAttCoef = 0.0f;
+    float limRelCoef = 0.0f;
+
+    // --- Buffers ---
+    float[524288] spuRam;
+    float[39] dsHistL;
+    float[39] dsHistR;
+    float[39] usHistL;
+    float[39] usHistR;
+
+    // 39-Tap PS1 Half-Band FIR Coefficients (Normalized by 32768.0)
+    const float[39] FIR_COEFF = (
+        -1.0f     / 32768.0f,
+         0.0f     / 32768.0f,
+         2.0f     / 32768.0f,
+         0.0f     / 32768.0f,
+        -10.0f    / 32768.0f,
+         0.0f     / 32768.0f,
+         35.0f    / 32768.0f,
+         0.0f     / 32768.0f,
+        -103.0f   / 32768.0f,
+         0.0f     / 32768.0f,
+         266.0f   / 32768.0f,
+         0.0f     / 32768.0f,
+        -616.0f   / 32768.0f,
+         0.0f     / 32768.0f,
+         1332.0f  / 32768.0f,
+         0.0f     / 32768.0f,
+        -2960.0f  / 32768.0f,
+         0.0f     / 32768.0f,
+         10246.0f / 32768.0f,
+         16384.0f / 32768.0f,
+         10246.0f / 32768.0f,
+         0.0f     / 32768.0f,
+        -2960.0f  / 32768.0f,
+         0.0f     / 32768.0f,
+         1332.0f  / 32768.0f,
+         0.0f     / 32768.0f,
+        -616.0f   / 32768.0f,
+         0.0f     / 32768.0f,
+         266.0f   / 32768.0f,
+         0.0f     / 32768.0f,
+        -103.0f   / 32768.0f,
+         0.0f     / 32768.0f,
+         35.0f    / 32768.0f,
+         0.0f     / 32768.0f,
+        -10.0f    / 32768.0f,
+         0.0f     / 32768.0f,
+         2.0f     / 32768.0f,
+         0.0f     / 32768.0f,
+        -1.0f     / 32768.0f
+    );
+
+    // Sony SDK Reverb Presets: 9 presets x 33 entries (mBASE + 32 SPU registers)
+    const int[297] PRESET_TABLE = (
+        // 0: Room
+        0x1FB00,
+        0x007D, 0x005B, 0x6D80, 0x54B8,-0x4130, 0x0000, 0x0000,-0x4580,
+        0x5800, 0x5300, 0x0183, 0x0115, 0x0151, 0x00E7, 0x012B, 0x00BD,
+        0x0117, 0x00A9, 0x00A7, 0x0053, 0x0000, 0x0000, 0x0000, 0x0000,
+        0x0055, 0x0001, 0x0208, 0x0290, 0x02F4, 0x0358,-0x8000,-0x8000,
+
+        // 1: Studio Small
+        0x1FA00,
+        0x0033, 0x0025, 0x70F0, 0x4FA8,-0x4320, 0x4410,-0x3F10,-0x4580,
+        0x5800, 0x5300, 0x0134, 0x00E1, 0x010E, 0x00BD, 0x00F2, 0x00A3,
+        0x00E3, 0x0093, 0x0091, 0x0049, 0x007B, 0x0037, 0x0065, 0x0025,
+        0x004B, 0x0001, 0x0170, 0x01AC, 0x01DC, 0x020A,-0x8000,-0x8000,
+
+        // 2: Studio Medium
+        0x1F800,
+        0x00B1, 0x007F, 0x70F0, 0x4FA8,-0x4320, 0x4510,-0x3F10,-0x4B80,
+        0x5800, 0x5300, 0x01F4, 0x0177, 0x01BA, 0x013B, 0x018E, 0x0111,
+        0x0179, 0x00F9, 0x00F7, 0x007D, 0x00D3, 0x005B, 0x00B3, 0x003D,
+        0x007F, 0x0001, 0x02B0, 0x036A, 0x03F4, 0x047E,-0x8000,-0x8000,
+
+        // 3: Studio Large
+        0x1F400,
+        0x00E3, 0x00A9, 0x6F60, 0x4FA8,-0x4320, 0x4510,-0x3F10,-0x5980,
+        0x5800, 0x5300, 0x02BE, 0x020D, 0x026E, 0x01BD, 0x022E, 0x017F,
+        0x020F, 0x015D, 0x015B, 0x00AD, 0x0129, 0x007D, 0x00FD, 0x0053,
+        0x00AF, 0x0001, 0x03AA, 0x0496, 0x0548, 0x05FA,-0x8000,-0x8000,
+
+        // 4: Hall
+        0x1EC00,
+        0x01A5, 0x0139, 0x6000, 0x5000, 0x4C00,-0x4800,-0x4400,-0x4000,
+        0x6000, 0x5C00, 0x04E2, 0x03B3, 0x0456, 0x0327, 0x03E2, 0x02B9,
+        0x03B5, 0x0285, 0x0283, 0x0143, 0x0227, 0x00EB, 0x01D7, 0x009F,
+        0x0145, 0x0001, 0x0690, 0x083E, 0x0980, 0x0AC2,-0x8000,-0x8000,
+
+        // 5: Half Echo
+        0x1F600,
+        0x0017, 0x0013, 0x70F0, 0x4FA8,-0x4320, 0x4510,-0x3F10,-0x7B00,
+        0x5800, 0x5300, 0x026B, 0x0217, 0x0245, 0x01F3, 0x0223, 0x01D3,
+        0x0219, 0x01C7, 0x01C5, 0x00E3, 0x01A5, 0x00C5, 0x0189, 0x00AB,
+        0x00E5, 0x0001, 0x0290, 0x02B0, 0x02CC, 0x02E8,-0x8000,-0x8000,
+
+        // 6: Space Echo
+        0x1E400,
+        0x033D, 0x0231, 0x7E00, 0x5000,-0x4C00,-0x5000, 0x4C00,-0x5000,
+        0x6000, 0x5400, 0x06A4, 0x052D, 0x060E, 0x0497, 0x0588, 0x0415,
+        0x052F, 0x03B7, 0x03B5, 0x01DB, 0x0343, 0x016B, 0x02E1, 0x010B,
+        0x01DD, 0x0001, 0x09EA, 0x0D30, 0x0F6A, 0x11A4,-0x8000,-0x8000,
+
+        // 7: Chaos Echo
+        0x1D000,
+        0x0089, 0x005F, 0x5800, 0x6000, 0x0000, 0x4800, 0x0000,-0x5800,
+        0x4800, 0x4000, 0x0B72, 0x1700, 0x05BD, 0x114B, 0x0000, 0x0000,
+        0x05BB, 0x1149, 0x2280, 0x2E00, 0x1CCB, 0x284B, 0x0000, 0x0000,
+        0x1CC9, 0x2849, 0x2E90, 0x2F20, 0x2F88, 0x2FF0,-0x8000,-0x8000,
+
+        // 8: Delay
+        0x1D000,
+        0x0001, 0x0001, 0x6C00, 0x7FFF, 0x0000, 0x0000, 0x0000, 0x2800,
+        0x0000, 0x0000, 0x05F1, 0x0BE5, 0x0001, 0x05F5, 0x0000, 0x0000,
+        0x0001, 0x05F5, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+        0x0001, 0x0001, 0x0C00, 0x0C10, 0x0C20, 0x0C30,-0x8000,-0x8000
+    );
+
+    // --- Event Handlers ---
+    event preset (float v)      { paramPreset = clamp (int (floor (v + 0.5f)), 0, 8); updateParameters(); }
+    event mix (float v)         { paramMix = clamp (v, 0.0f, 100.0f); updateParameters(); }
+    event inputGain (float v)   { paramInputGain = clamp (v, -12.0f, 12.0f); updateParameters(); }
+    event wallScale (float v)   { paramWallScale = clamp (v, 0.0f, 1.25f); updateParameters(); }
+    event dampScale (float v)   { paramDampScale = clamp (v, 0.25f, 2.5f); updateParameters(); }
+    event stereoWidth (float v) { paramWidth = clamp (v, 0.0f, 100.0f); updateParameters(); }
+    event hwMode (float v)      { paramHwMode = clamp (int (floor (v + 0.5f)), 0, 2); updateParameters(); }
+
+    void init()
+    {
+        resetBuffers();
+        updateParameters();
+    }
+
+    float q15 (float x)
+    {
+        if (paramHwMode == 0)
+        {
+            if (abs (x) < (0.5f / 32768.0f))
+                return 0.0f;
+            return clamp (floor (x * 32768.0f + 0.5f) / 32768.0f, -1.0f, 0.999969482421875f);
+        }
+        return x;
+    }
+
+    // Soft-knee saturation: transparent below +/-0.70, smoothly rounds off peaks up to +/-1.0
+    float softClip (float x)
+    {
+        float ax = abs (x);
+        if (ax <= 0.70f)
+            return x;
+
+        float over = ax - 0.70f;
+        float shaped = 0.70f + 0.30f * (over / (over + 0.30f));
+        return (x < 0.0f) ? -shaped : shaped;
+    }
+
+    // 4-point Cubic Hermite (Catmull-Rom) interpolator
+    float hermite (float y0, float y1, float y2, float y3, float t)
+    {
+        float c0 = y1;
+        float c1 = 0.5f * (y2 - y0);
+        float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        return ((c3 * t + c2) * t + c1) * t + c0;
+    }
+
+    int wrapOffset (int offset)
+    {
+        int idx = (spuPos + offset) % bufLen;
+        if (idx < 0)
+            idx += bufLen;
+        return idx;
+    }
+
+    float spuRead (int offset)
+    {
+        return q15 (spuRam.at (wrapOffset (offset)));
+    }
+
+    void spuWrite (int offset, float val)
+    {
+        spuRam.at (wrapOffset (offset)) = q15 (val);
+    }
+
+    float evalFirL (int writeIdx)
+    {
+        float acc = 0.0f;
+        for (int k = 0; k < FIR_LEN; ++k)
+        {
+            int idx = (writeIdx - k + FIR_LEN) % FIR_LEN;
+            acc += dsHistL.at (idx) * FIR_COEFF.at (k);
+        }
+        return acc;
+    }
+
+    float evalFirR (int writeIdx)
+    {
+        float acc = 0.0f;
+        for (int k = 0; k < FIR_LEN; ++k)
+        {
+            int idx = (writeIdx - k + FIR_LEN) % FIR_LEN;
+            acc += dsHistR.at (idx) * FIR_COEFF.at (k);
+        }
+        return acc;
+    }
+
+    float evalUsFirL (int writeIdx)
+    {
+        float acc = 0.0f;
+        for (int k = 0; k < FIR_LEN; ++k)
+        {
+            int idx = (writeIdx - k + FIR_LEN) % FIR_LEN;
+            acc += usHistL.at (idx) * FIR_COEFF.at (k);
+        }
+        return acc;
+    }
+
+    float evalUsFirR (int writeIdx)
+    {
+        float acc = 0.0f;
+        for (int k = 0; k < FIR_LEN; ++k)
+        {
+            int idx = (writeIdx - k + FIR_LEN) % FIR_LEN;
+            acc += usHistR.at (idx) * FIR_COEFF.at (k);
+        }
+        return acc;
+    }
+
+    void resetBuffers()
+    {
+        for (int i = 0; i < MAX_SPU_WORDS; ++i)
+            spuRam.at (i) = 0.0f;
+
+        for (int k = 0; k < FIR_LEN; ++k)
+        {
+            dsHistL.at (k) = 0.0f;
+            dsHistR.at (k) = 0.0f;
+            usHistL.at (k) = 0.0f;
+            usHistR.at (k) = 0.0f;
+        }
+
+        spuPos    = 0;
+        dsIdx     = 0;
+        usIdx     = 0;
+        phase22k  = 0;
+        tick44k   = 0.0f;
+
+        inHist0L  = 0.0f; inHist1L = 0.0f; inHist2L = 0.0f; inHist3L = 0.0f;
+        inHist0R  = 0.0f; inHist1R = 0.0f; inHist2R = 0.0f; inHist3R = 0.0f;
+        outHist0L = 0.0f; outHist1L = 0.0f; outHist2L = 0.0f; outHist3L = 0.0f;
+        outHist0R = 0.0f; outHist1R = 0.0f; outHist2R = 0.0f; outHist3R = 0.0f;
+
+        aaZ1L     = 0.0f; aaZ2L = 0.0f;
+        aaZ1R     = 0.0f; aaZ2R = 0.0f;
+
+        spuOutL   = 0.0f;
+        spuOutR   = 0.0f;
+        limEnv    = 0.0f;
+    }
+
+    void updateParameters()
+    {
+        int pBase = paramPreset * 33;
+        float srate = float (processor.frequency);
+        float offScale = (paramHwMode == 2) ? (4.0f * (srate / SPU_CORE_RATE)) : 4.0f;
+
+        if ((paramPreset != lastPreset) || ((paramHwMode == 2) != (lastHwMode == 2)))
+        {
+            lastPreset = paramPreset;
+            lastHwMode = paramHwMode;
+            int mBASE = PRESET_TABLE.at (pBase + 0);
+            bufLen = clamp (int (floor (float (0x20000 - mBASE) * offScale + 0.5f)), 16, MAX_SPU_WORDS);
+            resetBuffers();
+        }
+        lastHwMode = paramHwMode;
+
+        dAPF1   = max (1, int (floor (float (PRESET_TABLE.at (pBase + 1))  * offScale + 0.5f)));
+        dAPF2   = max (1, int (floor (float (PRESET_TABLE.at (pBase + 2))  * offScale + 0.5f)));
+        mLSAME  = int (floor (float (PRESET_TABLE.at (pBase + 11)) * offScale + 0.5f));
+        mRSAME  = int (floor (float (PRESET_TABLE.at (pBase + 12)) * offScale + 0.5f));
+        mLCOMB1 = int (floor (float (PRESET_TABLE.at (pBase + 13)) * offScale + 0.5f));
+        mRCOMB1 = int (floor (float (PRESET_TABLE.at (pBase + 14)) * offScale + 0.5f));
+        mLCOMB2 = int (floor (float (PRESET_TABLE.at (pBase + 15)) * offScale + 0.5f));
+        mRCOMB2 = int (floor (float (PRESET_TABLE.at (pBase + 16)) * offScale + 0.5f));
+        dLSAME  = int (floor (float (PRESET_TABLE.at (pBase + 17)) * offScale + 0.5f));
+        dRSAME  = int (floor (float (PRESET_TABLE.at (pBase + 18)) * offScale + 0.5f));
+        mLDIFF  = int (floor (float (PRESET_TABLE.at (pBase + 19)) * offScale + 0.5f));
+        mRDIFF  = int (floor (float (PRESET_TABLE.at (pBase + 20)) * offScale + 0.5f));
+        mLCOMB3 = int (floor (float (PRESET_TABLE.at (pBase + 21)) * offScale + 0.5f));
+        mRCOMB3 = int (floor (float (PRESET_TABLE.at (pBase + 22)) * offScale + 0.5f));
+        mLCOMB4 = int (floor (float (PRESET_TABLE.at (pBase + 23)) * offScale + 0.5f));
+        mRCOMB4 = int (floor (float (PRESET_TABLE.at (pBase + 24)) * offScale + 0.5f));
+        dLDIFF  = int (floor (float (PRESET_TABLE.at (pBase + 25)) * offScale + 0.5f));
+        dRDIFF  = int (floor (float (PRESET_TABLE.at (pBase + 26)) * offScale + 0.5f));
+        mLAPF1  = int (floor (float (PRESET_TABLE.at (pBase + 27)) * offScale + 0.5f));
+        mRAPF1  = int (floor (float (PRESET_TABLE.at (pBase + 28)) * offScale + 0.5f));
+        mLAPF2  = int (floor (float (PRESET_TABLE.at (pBase + 29)) * offScale + 0.5f));
+        mRAPF2  = int (floor (float (PRESET_TABLE.at (pBase + 30)) * offScale + 0.5f));
+
+        float baseIir = clamp ((float (PRESET_TABLE.at (pBase + 3)) / 32768.0f) / paramDampScale, 0.02f, 0.999969482421875f);
+        vIIR = (paramHwMode == 2) ? (1.0f - pow (1.0f - baseIir, SPU_CORE_RATE / srate)) : baseIir;
+
+        vCOMB1 = float (PRESET_TABLE.at (pBase + 4))  / 32768.0f;
+        vCOMB2 = float (PRESET_TABLE.at (pBase + 5))  / 32768.0f;
+        vCOMB3 = float (PRESET_TABLE.at (pBase + 6))  / 32768.0f;
+        vCOMB4 = float (PRESET_TABLE.at (pBase + 7))  / 32768.0f;
+
+        // Keep max wall feedback just shy of unity (+/-0.992) so Half Echo at high decay stays musical
+        vWALL  = clamp ((float (PRESET_TABLE.at (pBase + 8)) / 32768.0f) * paramWallScale, -0.992f, 0.992f);
+        vAPF1  = float (PRESET_TABLE.at (pBase + 9))  / 32768.0f;
+        vAPF2  = float (PRESET_TABLE.at (pBase + 10)) / 32768.0f;
+        vLIN   = float (PRESET_TABLE.at (pBase + 31)) / 32768.0f;
+        vRIN   = float (PRESET_TABLE.at (pBase + 32)) / 32768.0f;
+
+        wetMix   = paramMix * 0.01f;
+        dryMix   = 1.0f - wetMix;
+        inGain   = pow (10.0f, paramInputGain / 20.0f);
+        widthAmt = paramWidth * 0.01f;
+
+        // Wet Limiter Time Constants (0.5 ms attack, 80 ms release)
+        limAttCoef = exp (-1.0f / (0.0005f * srate));
+        limRelCoef = exp (-1.0f / (0.080f  * srate));
+
+        // 2-pole Butterworth 20 kHz anti-aliasing filter when host rate > 44.1 kHz
+        useAaFilter = (srate > (SPU_BASE_RATE + 100.0f));
+        if (useAaFilter)
+        {
+            float fc = 20000.0f;
+            float w0 = TWO_PI * fc / srate;
+            float cosW0 = cos (w0);
+            float alpha = sin (w0) / 1.41421356f; // Q = 0.7071
+            float a0 = 1.0f + alpha;
+            aaB0 = ((1.0f - cosW0) * 0.5f) / a0;
+            aaB1 = (1.0f - cosW0) / a0;
+            aaB2 = aaB0;
+            aaA1 = (-2.0f * cosW0) / a0;
+            aaA2 = (1.0f - alpha) / a0;
+        }
+    }
+
+    void processSpuTick (float inL, float inR)
+    {
+        // 1. Input Scaling (0.25x headroom prevents 4-comb + 2-APF summation from clipping Q15)
+        float Lin = q15 (inL * vLIN * 0.25f);
+        float Rin = q15 (inR * vRIN * 0.25f);
+
+        // 2. Same-Side Reflection (1-pole IIR lowpass damped wall feedback)
+        float lsamePrev = spuRead (mLSAME - 1);
+        float lsameNew  = (Lin + spuRead (dLSAME) * vWALL - lsamePrev) * vIIR + lsamePrev;
+        spuWrite (mLSAME, lsameNew);
+
+        float rsamePrev = spuRead (mRSAME - 1);
+        float rsameNew  = (Rin + spuRead (dRSAME) * vWALL - rsamePrev) * vIIR + rsamePrev;
+        spuWrite (mRSAME, rsameNew);
+
+        // 3. Different-Side Reflection (Stereo cross-channel wall feedback)
+        float ldiffPrev = spuRead (mLDIFF - 1);
+        float ldiffNew  = (Lin + spuRead (dRDIFF) * vWALL - ldiffPrev) * vIIR + ldiffPrev;
+        spuWrite (mLDIFF, ldiffNew);
+
+        float rdiffPrev = spuRead (mRDIFF - 1);
+        float rdiffNew  = (Rin + spuRead (dLDIFF) * vWALL - rdiffPrev) * vIIR + rdiffPrev;
+        spuWrite (mRDIFF, rdiffNew);
+
+        // 4. Early Echo (4-tap parallel comb sum)
+        float Lout = vCOMB1 * spuRead (mLCOMB1)
+                   + vCOMB2 * spuRead (mLCOMB2)
+                   + vCOMB3 * spuRead (mLCOMB3)
+                   + vCOMB4 * spuRead (mLCOMB4);
+
+        float Rout = vCOMB1 * spuRead (mRCOMB1)
+                   + vCOMB2 * spuRead (mRCOMB2)
+                   + vCOMB3 * spuRead (mRCOMB3)
+                   + vCOMB4 * spuRead (mRCOMB4);
+
+        // 5. All-Pass Filter 1
+        float apf1L = spuRead (mLAPF1 - dAPF1);
+        Lout -= vAPF1 * apf1L;
+        spuWrite (mLAPF1, Lout);
+        Lout = Lout * vAPF1 + apf1L;
+
+        float apf1R = spuRead (mRAPF1 - dAPF1);
+        Rout -= vAPF1 * apf1R;
+        spuWrite (mRAPF1, Rout);
+        Rout = Rout * vAPF1 + apf1R;
+
+        // 6. All-Pass Filter 2
+        float apf2L = spuRead (mLAPF2 - dAPF2);
+        Lout -= vAPF2 * apf2L;
+        spuWrite (mLAPF2, Lout);
+        Lout = Lout * vAPF2 + apf2L;
+
+        float apf2R = spuRead (mRAPF2 - dAPF2);
+        Rout -= vAPF2 * apf2R;
+        spuWrite (mRAPF2, Rout);
+        Rout = Rout * vAPF2 + apf2R;
+
+        // 7. Advance circular SPU RAM cursor modulo bufLen
+        spuPos += 1;
+        if (spuPos >= bufLen)
+            spuPos = 0;
+
+        // Compensate 0.25x headroom and soft-clip peaks before Q15 to avoid harsh aliasing
+        spuOutL = q15 (softClip (Lout * 4.0f));
+        spuOutR = q15 (softClip (Rout * 4.0f));
+    }
+
+    void main()
+    {
+        loop
+        {
+            float dryL = in[0];
+            float dryR = in[1];
+            float drvL = dryL * inGain;
+            float drvR = dryR * inGain;
+
+            float wetL = 0.0f;
+            float wetR = 0.0f;
+
+            if (paramHwMode == 2)
+            {
+                processSpuTick (drvL, drvR);
+                wetL = spuOutL;
+                wetR = spuOutR;
+            }
+            else
+            {
+                // Anti-alias ultrasonic content when host sample rate > 44.1 kHz
+                float aaInL = drvL;
+                float aaInR = drvR;
+                if (useAaFilter)
+                {
+                    float yL = aaB0 * drvL + aaZ1L;
+                    aaZ1L = aaB1 * drvL - aaA1 * yL + aaZ2L;
+                    aaZ2L = aaB2 * drvL - aaA2 * yL;
+                    aaInL = yL;
+
+                    float yR = aaB0 * drvR + aaZ1R;
+                    aaZ1R = aaB1 * drvR - aaA1 * yR + aaZ2R;
+                    aaZ2R = aaB2 * drvR - aaA2 * yR;
+                    aaInR = yR;
+                }
+
+                // Shift 4-point host input history (inHist2 = previous host sample, inHist3 = current)
+                inHist0L = inHist1L; inHist1L = inHist2L; inHist2L = inHist3L; inHist3L = aaInL;
+                inHist0R = inHist1R; inHist1R = inHist2R; inHist2R = inHist3R; inHist3R = aaInR;
+
+                float srate = float (processor.frequency);
+                float step44k = SPU_BASE_RATE / srate;
+                float prevTick = tick44k;
+                tick44k += step44k;
+                float rem = 1.0f - prevTick;
+
+                while (tick44k >= 1.0f)
+                {
+                    float subFrac = clamp (rem / step44k, 0.0f, 1.0f);
+                    float in44kL = hermite (inHist0L, inHist1L, inHist2L, inHist3L, subFrac);
+                    float in44kR = hermite (inHist0R, inHist1R, inHist2R, inHist3R, subFrac);
+
+                    dsHistL.at (dsIdx) = in44kL;
+                    dsHistR.at (dsIdx) = in44kR;
+
+                    if (phase22k == 0)
+                    {
+                        float dsL = evalFirL (dsIdx);
+                        float dsR = evalFirR (dsIdx);
+                        processSpuTick (dsL, dsR);
+
+                        usHistL.at (usIdx) = spuOutL;
+                        usHistR.at (usIdx) = spuOutR;
+                    }
+                    else
+                    {
+                        usHistL.at (usIdx) = 0.0f;
+                        usHistR.at (usIdx) = 0.0f;
+                    }
+
+                    float curr44kL = evalUsFirL (usIdx) * 2.0f;
+                    float curr44kR = evalUsFirR (usIdx) * 2.0f;
+
+                    // Shift 4-point 44.1 kHz output history for cubic upsampling
+                    outHist0L = outHist1L; outHist1L = outHist2L; outHist2L = outHist3L; outHist3L = curr44kL;
+                    outHist0R = outHist1R; outHist1R = outHist2R; outHist2R = outHist3R; outHist3R = curr44kR;
+
+                    dsIdx += 1;
+                    if (dsIdx >= FIR_LEN) dsIdx = 0;
+                    usIdx += 1;
+                    if (usIdx >= FIR_LEN) usIdx = 0;
+
+                    phase22k = 1 - phase22k;
+                    tick44k -= 1.0f;
+                    rem += 1.0f;
+                }
+
+                wetL = hermite (outHist0L, outHist1L, outHist2L, outHist3L, tick44k);
+                wetR = hermite (outHist0R, outHist1R, outHist2R, outHist3R, tick44k);
+            }
+
+            // Mid/Side Stereo Width Control
+            float mid  = 0.5f * (wetL + wetR);
+            float side = 0.5f * (wetL - wetR) * widthAmt;
+            wetL = mid + side;
+            wetR = mid - side;
+
+            // Stereo-Linked Wet Peak Limiter (-1.4 dBFS ceiling)
+            float ceiling = 0.85f;
+            float peak = max (abs (wetL), abs (wetR));
+            if (peak > limEnv)
+                limEnv = limAttCoef * limEnv + (1.0f - limAttCoef) * peak;
+            else
+                limEnv = limRelCoef * limEnv + (1.0f - limRelCoef) * peak;
+
+            float limGain = (limEnv > ceiling) ? (ceiling / limEnv) : 1.0f;
+            wetL = softClip (wetL * limGain);
+            wetR = softClip (wetR * limGain);
+
+            // Final Dry/Wet Output Mix
+            out <- float<2> (dryL * dryMix + wetL * wetMix,
+                             dryR * dryMix + wetR * wetMix);
+
+            advance();
+        }
+    }
+}

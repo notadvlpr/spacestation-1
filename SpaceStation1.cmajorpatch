@@ -1,0 +1,17 @@
+{
+  "CmajorVersion": 1,
+  "ID": "com.spacestation.spacestation1",
+  "version": "1.0.0",
+  "name": "SpaceStation 1",
+  "description": "PS1 SPU Hardware Reverb (Nocash PSX-SPX Accurate)",
+  "category": "effect",
+  "manufacturer": "SpaceStation",
+  "isInstrument": false,
+  "source": "SpaceStation1.cmajor",
+  "view": {
+    "src": "index.js",
+    "width": 980,
+    "height": 220,
+    "resizable": true
+  }
+}
